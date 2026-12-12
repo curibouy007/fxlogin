@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forex AI Bot login</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#1a1a19;color:#f2f2ee;font:17px/1.5 system-ui,sans-serif;text-align:center;padding:24px}
+a{display:inline-block;margin-top:18px;background:#ffe600;color:#111;font-weight:700;padding:14px 22px;border-radius:12px;text-decoration:none}
+p{color:#9a9a94;max-width:420px}
+</style>
+</head>
+<body>
+<div>
+  <h1 style="font-size:26px;margin:0 0 8px">Returning to Forex AI Bot…</h1>
+  <p id="msg">If the app doesn't open by itself, tap the button.</p>
+  <a id="open" href="#">Open Forex AI Bot</a>
+</div>
+<script>
+/* Deriv sends the login code here; this page passes it on to the app and keeps nothing. */
+const q = location.search || '';
+const appLink = 'com.techcky.derivbot://callback' + q;
+const intent = 'intent://callback' + q + '#Intent;scheme=com.techcky.derivbot;package=com.techcky.derivbot;end';
+document.getElementById('open').href = /Android/i.test(navigator.userAgent) ? intent : appLink;
+if (!q.includes('code=') && !q.includes('error=')) document.getElementById('msg').textContent = 'This page is only used during login to Forex AI Bot.';
+else location.replace(/Android/i.test(navigator.userAgent) ? intent : appLink);
+</script>
+</body>
+</html>
