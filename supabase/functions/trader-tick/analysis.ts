@@ -1,5 +1,5 @@
 // Indicators and price-action structure detectors for trader-tick.
-export type Candle = { o: number; h: number; l: number; c: number };
+export type Candle = { o: number; h: number; l: number; c: number; t?: number }; // t = epoch seconds (candle open)
 export const round2 = (x: number) => Math.round(x * 100) / 100;
 export const r6 = (x: number | null) => (x == null ? null : Math.round(x * 1e6) / 1e6);
 export function sma(v: number[], n: number) {
@@ -183,6 +183,9 @@ export function candlePatterns(cs: Candle[]) {
   if (up(a) && body(b) < body(a) * 0.4 && dn(c) && c.c < (a.o + a.c) / 2) out.push("evening star");
   if (up(a) && up(b) && up(c) && b.c > a.c && c.c > b.c) out.push("three white soldiers");
   if (dn(a) && dn(b) && dn(c) && b.c < a.c && c.c < b.c) out.push("three black crows");
+  if (body(c) / rng(c) > 0.9) out.push(up(c) ? "bullish marubozu (strong continuation)" : "bearish marubozu (strong continuation)");
+  if (a.h > b.h && a.l < b.l && dn(a) && up(c) && c.c > a.o) out.push("three inside up (bullish reversal)");
+  if (a.h > b.h && a.l < b.l && up(a) && dn(c) && c.c < a.o) out.push("three inside down (bearish reversal)");
   if (b.h > c.h && b.l < c.l) out.push(dn(b) && up(c) ? "bullish harami" : up(b) && dn(c) ? "bearish harami" : "inside bar");
   if (Math.abs(b.l - c.l) < 0.05 * rng(c) && dn(b) && up(c)) out.push("tweezer bottom");
   if (Math.abs(b.h - c.h) < 0.05 * rng(c) && up(b) && dn(c)) out.push("tweezer top");
@@ -252,7 +255,15 @@ export function crt3(cs: Candle[]) {
   let signal = "no valid CRT (no CRT, no trade)";
   if (insideClose && sweptHigh && !sweptLow) signal = "VALID bearish CRT: C2 swept C1 high and closed inside; target C1 50% then C1 low";
   else if (insideClose && sweptLow && !sweptHigh) signal = "VALID bullish CRT: C2 swept C1 low and closed inside; target C1 50% then C1 high";
-  return { c1_high: r6(c1.h), c1_mid_50: r6((c1.h + c1.l) / 2), c1_low: r6(c1.l), signal };
+  // CRT TBS ebook: C1 should be a big-bodied candle with small wicks; skip if price already sits near the 50% (poor room).
+  const rng = Math.max(1e-12, c1.h - c1.l), mid = (c1.h + c1.l) / 2, price = cs.at(-1)!.c;
+  const bodyRatio = Math.round((Math.abs(c1.c - c1.o) / rng) * 100) / 100;
+  const roomTo50 = Math.round((Math.abs(price - mid) / rng) * 100) / 100;
+  return {
+    c1_high: r6(c1.h), c1_mid_50: r6(mid), c1_low: r6(c1.l), signal,
+    c1_body_ratio: bodyRatio, c1_quality: bodyRatio >= 0.6 ? "strong (big body, small wicks)" : "weak C1",
+    room_to_50pct: roomTo50, room: roomTo50 < 0.15 ? "price already near 50%: poor reward, skip" : "ok",
+  };
 }
 
 // Turtle Soup: the last completed candle ran an old swing high/low and closed back on the other side (false breakout).
@@ -328,12 +339,259 @@ export function marketPhase(cs: Candle[]) {
   return r < 0.7 ? "compression / accumulation (be patient)" : r > 1.3 ? "expansion (strong move)" : "normal";
 }
 
+// ---------- Batch 3: CRT TBS, candlestick bible, SLP, Lowkey, trendlines, Babypips ----------
+
+// TBS (CRT TBS ebook): a completed candle CLOSES its body beyond an old swing high/low (formed 2-6 candles earlier = A+),
+// then a later completed candle closes back on the other side. Model #1 confirmation: a later close beyond the TBS candle's opposite extreme.
+export function tbs(cs: Candle[]) {
+  const done = cs.slice(0, -1); // completed candles only
+  if (done.length < 12) return "none";
+  const sw = swings(done);
+  for (let i = done.length - 1; i >= Math.max(3, done.length - 5); i--) {
+    const c = done[i], prev = done[i - 1];
+    for (const s of sw.filter((x) => x.i < i - 1).slice(-6)) {
+      const gap = i - s.i, aplus = gap >= 2 && gap <= 6 ? " (A+: level 2-6 candles old)" : "";
+      if (s.kind === "H" && c.c > s.p && prev.c <= s.p) {
+        const back = done.slice(i + 1).some((x) => x.c < s.p);
+        if (!back) continue;
+        const model1 = done.slice(i + 1).some((x) => x.c < c.l);
+        return `bearish TBS: body closed above old high ${r6(s.p)} then closed back below${aplus}; Model #1 sell confirmation ${model1 ? "CONFIRMED (close below TBS candle low)" : "pending"}`;
+      }
+      if (s.kind === "L" && c.c < s.p && prev.c >= s.p) {
+        const back = done.slice(i + 1).some((x) => x.c > s.p);
+        if (!back) continue;
+        const model1 = done.slice(i + 1).some((x) => x.c > c.h);
+        return `bullish TBS: body closed below old low ${r6(s.p)} then closed back above${aplus}; Model #1 buy confirmation ${model1 ? "CONFIRMED (close above TBS candle high)" : "pending"}`;
+      }
+    }
+  }
+  return "none";
+}
+
+// Inside bar and inside-bar false breakout (Candlestick Trading Bible): mother bar, inside bar, then a candle pokes out of the
+// mother/inside range but CLOSES back inside the mother bar -> trade the opposite way.
+export function insideBarSetups(cs: Candle[]) {
+  const done = cs.slice(0, -1);
+  if (done.length < 4) return "none";
+  for (let k = done.length - 1; k >= done.length - 3 && k >= 2; k--) {
+    const m = done[k - 2], ib = done[k - 1], b = done[k];
+    if (!(ib.h <= m.h && ib.l >= m.l)) continue;
+    const insideMother = b.c < m.h && b.c > m.l;
+    if (b.h > ib.h && insideMother && b.l >= ib.l) return `bearish inside-bar FALSE BREAKOUT (broke up, closed back inside mother bar ${r6(m.l)}-${r6(m.h)})`;
+    if (b.l < ib.l && insideMother && b.h <= ib.h) return `bullish inside-bar FALSE BREAKOUT (broke down, closed back inside mother bar ${r6(m.l)}-${r6(m.h)})`;
+    if (b.c > m.h) return "inside bar broke UP and closed above mother bar (continuation up)";
+    if (b.c < m.l) return "inside bar broke DOWN and closed below mother bar (continuation down)";
+  }
+  const m = done.at(-2)!, ib = done.at(-1)!;
+  if (ib.h <= m.h && ib.l >= m.l) return `inside bar forming (mother ${r6(m.l)}-${r6(m.h)}): wait for breakout or false breakout`;
+  return "none";
+}
+
+// Lowkey "Type 1 engulfing" liquidity area: two same-colour candles, the second wicks through the first's range and closes beyond it.
+export function type1Engulfing(cs: Candle[]) {
+  const done = cs.slice(0, -1);
+  for (let i = done.length - 1; i >= Math.max(1, done.length - 20); i--) {
+    const a = done[i - 1], b = done[i];
+    if (a.c < a.o && b.c < b.o && b.h > a.h && b.c < a.l) return { dir: "bearish", zone_high: r6(b.h), zone_low: r6(Math.min(a.o, a.c)), candles_ago: cs.length - 1 - i };
+    if (a.c > a.o && b.c > b.o && b.l < a.l && b.c > a.h) return { dir: "bullish", zone_high: r6(Math.max(a.o, a.c)), zone_low: r6(b.l), candles_ago: cs.length - 1 - i };
+  }
+  return null;
+}
+
+// Dynamic levels (Bible: 8 and 21 SMA), Bollinger false breakout, choppiness, trendline from the last two swings.
+export function dynamicLevels(cs: Candle[]) {
+  const cl = cs.map((c) => c.c), last = cs.at(-1)!, prevDone = cs.at(-2)!;
+  const s8 = sma(cl, 8), s21 = sma(cl, 21), a = atr(cs) || 0;
+  const near = (lv: number | null) => lv != null && a > 0 && Math.min(Math.abs(last.l - lv), Math.abs(last.h - lv), Math.abs(last.c - lv)) < 0.3 * a;
+  const bb = bollinger(cl.slice(0, -1));
+  let bbFalse = "none";
+  if (bb && prevDone.h > bb.upper! && prevDone.c < bb.upper!) bbFalse = "wick above upper band, closed back inside (bearish false breakout)";
+  else if (bb && prevDone.l < bb.lower! && prevDone.c > bb.lower!) bbFalse = "wick below lower band, closed back inside (bullish false breakout)";
+  // Kaufman efficiency ratio over 20 candles: low = choppy, high = clean trend.
+  const n = Math.min(20, cl.length - 1);
+  let path = 0;
+  for (let i = cl.length - n; i < cl.length; i++) path += Math.abs(cl[i] - cl[i - 1]);
+  const er = path > 0 ? Math.abs(cl.at(-1)! - cl.at(-1 - n)!) / path : 0;
+  // Trendline through the last two swing lows (uptrend support) or highs (downtrend resistance).
+  const sw = swings(cs), L = sw.filter((s) => s.kind === "L").slice(-2), H = sw.filter((s) => s.kind === "H").slice(-2);
+  const line = (p: Swing[]) => p.length === 2 ? p[0].p + (p[1].p - p[0].p) * ((cs.length - 1 - p[0].i) / (p[1].i - p[0].i)) : null;
+  const upTl = L.length === 2 && L[1].p > L[0].p ? line(L) : null, dnTl = H.length === 2 && H[1].p < H[0].p ? line(H) : null;
+  return {
+    sma8: r6(s8), sma21: r6(s21), touching_sma21: near(s21), touching_sma8: near(s8),
+    bollinger_false_breakout: bbFalse,
+    efficiency_ratio: Math.round(er * 100) / 100,
+    choppiness: er < 0.2 ? "CHOPPY (stay away)" : er > 0.45 ? "clean directional move" : "normal",
+    rising_trendline: upTl == null ? null : { value_now: r6(upTl), price: last.c > upTl ? "above" : "BROKEN below", touching: near(upTl) },
+    falling_trendline: dnTl == null ? null : { value_now: r6(dnTl), price: last.c < dnTl ? "below" : "BROKEN above", touching: near(dnTl) },
+  };
+}
+
+// RSI series and regular/hidden divergence (Babypips divergence cheat sheet).
+function rsiSeries(cl: number[], n = 14): (number | null)[] {
+  return cl.map((_, i) => (i >= n ? rsi(cl.slice(0, i + 1), n) : null));
+}
+export function rsiDivergence(cs: Candle[]) {
+  const r = rsiSeries(cs.map((c) => c.c));
+  const sw = swings(cs);
+  const H = sw.filter((s) => s.kind === "H" && r[s.i] != null).slice(-2), L = sw.filter((s) => s.kind === "L" && r[s.i] != null).slice(-2);
+  const out: string[] = [];
+  if (H.length === 2) {
+    if (H[1].p > H[0].p && r[H[1].i]! < r[H[0].i]!) out.push("regular bearish (price HH, RSI LH): reversal warning");
+    if (H[1].p < H[0].p && r[H[1].i]! > r[H[0].i]!) out.push("hidden bearish (price LH, RSI HH): downtrend continuation, sell the rally");
+  }
+  if (L.length === 2) {
+    if (L[1].p < L[0].p && r[L[1].i]! > r[L[0].i]!) out.push("regular bullish (price LL, RSI HL): reversal warning");
+    if (L[1].p > L[0].p && r[L[1].i]! < r[L[0].i]!) out.push("hidden bullish (price HL, RSI LL): uptrend continuation, buy the dip");
+  }
+  return out;
+}
+
+// Breaker blocks (SLP / SMC): an order block that price later CLOSED through; it flips role.
+export function breakerBlocks(cs: Candle[]) {
+  return orderBlocks(cs).map((ob) => {
+    const i = cs.length - 1 - ob.candles_ago, later = cs.slice(i + 4);
+    const failed = ob.dir === "bullish" ? later.some((x) => x.c < ob.low) : later.some((x) => x.c > ob.high);
+    return failed ? { ...ob, breaker: ob.dir === "bullish" ? "failed bullish OB -> bearish breaker (resistance)" : "failed bearish OB -> bullish breaker (support)" } : null;
+  }).filter(Boolean);
+}
+
+// Daily pivot points from the previous completed daily candle (Babypips).
+export function pivots(daily: Candle[]) {
+  if (daily.length < 2) return null;
+  const d = daily.at(-2)!, pp = (d.h + d.l + d.c) / 3;
+  return { pp: r6(pp), r1: r6(2 * pp - d.l), s1: r6(2 * pp - d.h), r2: r6(pp + (d.h - d.l)), s2: r6(pp - (d.h - d.l)) };
+}
+
+// Forex session from UTC time (Babypips market hours): overlaps are busiest; Friday afternoon / Sunday are poor.
+export function sessionInfo(now = new Date()) {
+  const h = now.getUTCHours(), day = now.getUTCDay();
+  const s: string[] = [];
+  if (h >= 0 && h < 9) s.push("Tokyo");
+  if (h >= 7 && h < 16) s.push("London");
+  if (h >= 12 && h < 21) s.push("New York");
+  if (h >= 21 || h < 1) s.push("Sydney");
+  let quality = s.length >= 2 && s.includes("London") ? "BEST (London/NY or Tokyo/London overlap)" : s.includes("London") || s.includes("New York") ? "good" : "quiet";
+  if (day === 5 && h >= 17) quality = "poor (Friday afternoon)";
+  if (day === 0) quality = "poor (Sunday open)";
+  if (day === 1 && h < 12) quality += " | Monday morning: often consolidation/manipulation (Alchemist: avoid Monday trades)";
+  // ICT kill zones in New York time: London 02:00-05:00, NY AM 07:00-10:00 (incl. 08:30 news open).
+  const nyH = Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hourCycle: "h23" }).format(now));
+  const killzone = nyH >= 2 && nyH < 5 ? "London kill zone" : nyH >= 7 && nyH < 10 ? "New York AM kill zone" : nyH >= 19 || nyH < 0 ? "Asian range forming" : "outside kill zones";
+  return { sessions: s, quality, ict_killzone: killzone };
+}
+
+// ---------- Batch 4: ICT handbook + Alchemist (MSNR) ----------
+const nyParts = (t: number) => {
+  const p = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit", hour: "numeric", hourCycle: "h23" })
+    .formatToParts(new Date(t * 1000));
+  const g = (k: string) => p.find((x) => x.type === k)?.value ?? "";
+  return { day: `${g("year")}-${g("month")}-${g("day")}`, hour: Number(g("hour")) };
+};
+
+// ICT: New York midnight open (premium above / discount below), Asian range (19:00-00:00 NY) and whether it was swept and reclaimed (Judas swing).
+export function ictSessions(m15: Candle[]) {
+  const withT = m15.filter((c) => c.t != null);
+  if (withT.length < 40) return null;
+  const last = withT.at(-1)!, today = nyParts(last.t!).day;
+  const todays = withT.filter((c) => nyParts(c.t!).day === today);
+  const midnight = todays.find((c) => nyParts(c.t!).hour === 0);
+  // Asian range: from 19:00 NY the previous evening up to midnight.
+  const asia = withT.filter((c) => { const p = nyParts(c.t!); return p.day !== today && p.hour >= 19; }).slice(-20);
+  const out: Record<string, unknown> = {};
+  if (midnight) {
+    out.ny_midnight_open = r6(midnight.o);
+    out.price_vs_midnight_open = last.c > midnight.o ? "premium (above) - favour sells in a bearish bias" : "discount (below) - favour buys in a bullish bias";
+  }
+  if (asia.length >= 8) {
+    const ah = Math.max(...asia.map((c) => c.h)), al = Math.min(...asia.map((c) => c.l));
+    const after = todays;
+    const sweptH = after.some((c) => c.h > ah), sweptL = after.some((c) => c.l < al);
+    const inside = last.c < ah && last.c > al;
+    let sig = "no sweep yet";
+    if (sweptH && !sweptL) sig = inside ? "Asian HIGH swept then back inside: Judas swing up -> bearish, target Asian low" : "Asian high broken, holding above";
+    else if (sweptL && !sweptH) sig = inside ? "Asian LOW swept then back inside: Judas swing down -> bullish, target Asian high" : "Asian low broken, holding below";
+    else if (sweptH && sweptL) sig = "both sides of Asian range taken";
+    out.asian_range = { high: r6(ah), low: r6(al), signal: sig };
+  }
+  // Previous day's range: premium/discount relative to its 50% equilibrium.
+  const prevDay = withT.filter((c) => nyParts(c.t!).day !== today);
+  if (prevDay.length >= 20) {
+    const ph = Math.max(...prevDay.slice(-96).map((c) => c.h)), pl = Math.min(...prevDay.slice(-96).map((c) => c.l)), eq = (ph + pl) / 2;
+    out.previous_day = { high: r6(ph), low: r6(pl), equilibrium: r6(eq), price_zone: last.c > eq ? "premium" : "discount" };
+  }
+  return out;
+}
+
+// Alchemist / MSNR: A levels (bullish close followed by bearish close = line-chart peak) and V levels (troughs),
+// "fresh" if no later wick has touched them. Plus Quasimodo (QM) reversal pattern.
+export function msnr(cs: Candle[]) {
+  const done = cs.slice(0, -1), price = cs.at(-1)!.c, a = atr(cs) || 0;
+  const A: { p: number; fresh: boolean }[] = [], V: { p: number; fresh: boolean }[] = [];
+  for (let i = 1; i < done.length - 1; i++) {
+    const p = done[i - 1], c = done[i], n = done[i + 1];
+    const later = done.slice(i + 2);
+    if (c.c > c.o && n.c < n.o && c.c >= p.c) A.push({ p: c.c, fresh: !later.some((x) => x.h >= c.c) });
+    if (c.c < c.o && n.c > n.o && c.c <= p.c) V.push({ p: c.c, fresh: !later.some((x) => x.l <= c.c) });
+  }
+  const above = A.filter((x) => x.p > price).sort((x, y) => x.p - y.p)[0];
+  const below = V.filter((x) => x.p < price).sort((x, y) => y.p - x.p)[0];
+  // QM: bearish = H, L, HH, then a lower low breaking L; level to sell = the first H (left shoulder). Mirror for bullish.
+  const sw = swings(cs);
+  let qm = "none";
+  const last4 = sw.slice(-4);
+  if (last4.length === 4) {
+    const [s1, s2, s3, s4] = last4;
+    if (s1.kind === "H" && s2.kind === "L" && s3.kind === "H" && s4.kind === "L" && s3.p > s1.p && s4.p < s2.p)
+      qm = `bearish Quasimodo: sell zone at left shoulder ~${r6(s1.p)}${a && Math.abs(price - s1.p) < 0.5 * a ? " (price AT the zone)" : ""}`;
+    if (s1.kind === "L" && s2.kind === "H" && s3.kind === "L" && s4.kind === "H" && s3.p < s1.p && s4.p > s2.p)
+      qm = `bullish Quasimodo: buy zone at left shoulder ~${r6(s1.p)}${a && Math.abs(price - s1.p) < 0.5 * a ? " (price AT the zone)" : ""}`;
+  }
+  return {
+    nearest_A_resistance: above ? { level: r6(above.p), fresh: above.fresh } : null,
+    nearest_V_support: below ? { level: r6(below.p), fresh: below.fresh } : null,
+    quasimodo: qm,
+  };
+}
+
+// ICT algorithmic order flow: bullish when up-close candles keep getting broken through and down-close candles hold as support.
+export function orderFlow(cs: Candle[]) {
+  const d = cs.slice(-13, -1);
+  if (d.length < 8) return "n/a";
+  let bull = 0, bear = 0;
+  for (let i = 0; i < d.length - 2; i++) {
+    const c = d[i], later = d.slice(i + 1, i + 4);
+    if (c.c > c.o && later.some((x) => x.c > c.h)) bull++;        // up-close candle pierced upward
+    if (c.c < c.o && later.every((x) => x.c > c.l)) bull++;       // down-close candle supported price
+    if (c.c < c.o && later.some((x) => x.c < c.l)) bear++;
+    if (c.c > c.o && later.every((x) => x.c < c.h)) bear++;
+  }
+  return bull > bear * 1.5 ? "bullish order flow" : bear > bull * 1.5 ? "bearish order flow" : "mixed order flow";
+}
+
+// How many timeframes agree on direction (Lowkey: trade only when at least two timeframes speak the same language).
+export function alignment(views: Record<string, ReturnType<typeof marketStructure> | null>) {
+  const bull: string[] = [], bear: string[] = [];
+  for (const [tf, v] of Object.entries(views)) {
+    if (!v) continue;
+    if (v.trend.startsWith("bullish")) bull.push(tf); else if (v.trend.startsWith("bearish")) bear.push(tf);
+  }
+  return { bullish: bull, bearish: bear, verdict: bull.length >= 2 && !bear.length ? "aligned bullish" : bear.length >= 2 && !bull.length ? "aligned bearish" : "mixed / not aligned" };
+}
+
 export function timeframeView(cs: Candle[], ohlcCount: number) {
   if (!cs.length) return null;
   return {
     last_close: cs.at(-1)!.c,
     structure: marketStructure(cs),
     structure_sequence: structureSequence(cs),
+    tbs: tbs(cs),
+    msnr: msnr(cs),
+    order_flow: orderFlow(cs),
+    inside_bar: insideBarSetups(cs),
+    type1_engulfing_zone: type1Engulfing(cs),
+    dynamic_levels: dynamicLevels(cs),
+    rsi_divergence: rsiDivergence(cs),
+    breaker_blocks: breakerBlocks(cs),
     phase: marketPhase(cs),
     fibonacci: fibonacci(cs),
     macd_histogram: macdHistogram(cs),

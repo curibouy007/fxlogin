@@ -1,6 +1,6 @@
 // Claude Trader — one trading cycle. pg_cron calls this every 5 minutes.
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import { type Candle, round2, r6, sma, ema, rsi, atr, summary, timeframeView } from "./analysis.ts";
+import { type Candle, round2, r6, sma, ema, rsi, atr, summary, timeframeView, pivots, sessionInfo, alignment, ictSessions } from "./analysis.ts";
 import { SYSTEM } from "./prompt.ts";
 
 const env = (k: string, d = "") => Deno.env.get(k) || d;
@@ -155,7 +155,7 @@ class Deriv {
   }
   async candles(symbol: string, granularity: number, count = 120) {
     const r = await this.market.call({ ticks_history: symbol, style: "candles", granularity, count, end: "latest" });
-    return (r.candles || []).map((c: any) => ({ o: +c.open, h: +c.high, l: +c.low, c: +c.close }));
+    return (r.candles || []).map((c: any) => ({ o: +c.open, h: +c.high, l: +c.low, c: +c.close, t: +c.epoch }));
   }
   async buy(symbol: string, direction: string, stake: number, minutes: number): Promise<number> {
     const p = await this.trade.call({
@@ -283,10 +283,16 @@ async function decide(symbol: string, kind: string, cs: Candle[], stats: Record<
   const safe = async (g: number, n: number) => { try { return await d.candles(symbol, g, n) as Candle[]; } catch { return [] as Candle[]; } };
   const [daily, h4, m15] = await Promise.all([safe(86400, 60), safe(14400, 120), safe(900, 120)]);
   const mtf = {
-    daily: timeframeView(daily, 10),
-    h4: timeframeView(h4, 12),
-    m15: timeframeView(m15, 20),
-    m5: timeframeView(cs, 20),
+    daily: timeframeView(daily, 6),
+    h4: timeframeView(h4, 8),
+    m15: timeframeView(m15, 12),
+    m5: timeframeView(cs, 12),
+  };
+  const context = {
+    daily_pivots: pivots(daily),
+    ict_sessions: kind === "forex" ? ictSessions(m15) : "n/a (synthetic index has no sessions)",
+    session: kind === "forex" ? sessionInfo() : "n/a (synthetic index trades 24/7)",
+    timeframe_alignment: alignment({ daily: mtf.daily?.structure ?? null, h4: mtf.h4?.structure ?? null, m15: mtf.m15?.structure ?? null, m5: mtf.m5?.structure ?? null }),
   };
   const { data: hist } = await sb.from("trades").select("direction,strategy,confidence,status,profit")
     .eq("symbol", symbol).neq("status", "open").order("id", { ascending: false }).limit(10);
@@ -298,6 +304,7 @@ async function decide(symbol: string, kind: string, cs: Candle[], stats: Record<
     `Time (UTC): ${nowIso()} | New York time: ${new Date().toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", hour: "numeric", minute: "2-digit" })}\nCandle size: ${CFG.candleSeconds / 60} minutes\n` +
     `Allowed duration: ${minDur}-${CFG.maxDur} minutes\n` +
     `5m indicators: ${JSON.stringify({ ...summary(cs), last_30_candles_ohlc: undefined })}\n` +
+    `Context: ${JSON.stringify(context)}\n` +
     `Multi-timeframe structure (oldest to newest OHLC): ${JSON.stringify(mtf)}\n` +
     `Strategy scoreboard: ${JSON.stringify(board)}\n` +
     `My last results on this symbol (newest first): ${JSON.stringify(hist ?? [])}\n` +
