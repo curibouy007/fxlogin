@@ -1,5 +1,7 @@
 // Claude Trader — one trading cycle. pg_cron calls this every 5 minutes.
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import { type Candle, round2, r6, sma, ema, rsi, atr, summary, timeframeView } from "./analysis.ts";
+import { SYSTEM } from "./prompt.ts";
 
 const env = (k: string, d = "") => Deno.env.get(k) || d;
 const num = (k: string, d: number) => {
@@ -203,223 +205,6 @@ async function notify(text?: string) {
   }
 }
 
-type Candle = { o: number; h: number; l: number; c: number };
-const round2 = (x: number) => Math.round(x * 100) / 100;
-const r6 = (x: number | null) => (x == null ? null : Math.round(x * 1e6) / 1e6);
-function sma(v: number[], n: number) {
-  return v.length >= n ? v.slice(-n).reduce((a, b) => a + b, 0) / n : null;
-}
-function ema(v: number[], n: number) {
-  if (v.length < n) return null;
-  const k = 2 / (n + 1);
-  let e = v.slice(0, n).reduce((a, b) => a + b, 0) / n;
-  for (let i = n; i < v.length; i++) e = v[i] * k + e * (1 - k);
-  return e;
-}
-function rsi(v: number[], n = 14) {
-  if (v.length <= n) return null;
-  let g = 0, l = 0;
-  for (let i = v.length - n; i < v.length; i++) {
-    const d = v[i] - v[i - 1];
-    if (d > 0) g += d; else l -= d;
-  }
-  return l === 0 ? 100 : 100 - 100 / (1 + g / l);
-}
-function atr(cs: Candle[], n = 14) {
-  if (cs.length <= n) return null;
-  let s = 0;
-  for (let i = cs.length - n; i < cs.length; i++) {
-    const c = cs[i], p = cs[i - 1];
-    s += Math.max(c.h - c.l, Math.abs(c.h - p.c), Math.abs(c.l - p.c));
-  }
-  return s / n;
-}
-function bollinger(v: number[], n = 20) {
-  if (v.length < n) return null;
-  const s = v.slice(-n), m = s.reduce((a, b) => a + b, 0) / n;
-  const sd = Math.sqrt(s.reduce((a, b) => a + (b - m) ** 2, 0) / n);
-  return { upper: r6(m + 2 * sd), lower: r6(m - 2 * sd), width_pct: r6((4 * sd / m) * 100) };
-}
-function summary(cs: Candle[]) {
-  const cl = cs.map((c) => c.c);
-  const e12 = ema(cl, 12), e26 = ema(cl, 26);
-  const recent = cs.slice(-50);
-  return {
-    last_price: cl.at(-1), sma20: r6(sma(cl, 20)), sma50: r6(sma(cl, 50)),
-    rsi14: r6(rsi(cl)), atr14: r6(atr(cs)),
-    macd: e12 != null && e26 != null ? r6(e12 - e26) : null,
-    bollinger20: bollinger(cl),
-    high_50: Math.max(...recent.map((c) => c.h)), low_50: Math.min(...recent.map((c) => c.l)),
-    change_last_12_candles_pct: cl.length > 13 ? r6((cl.at(-1)! / cl.at(-13)! - 1) * 100) : null,
-    last_30_candles_ohlc: cs.slice(-30).map((c) => [c.o, c.h, c.l, c.c]),
-  };
-}
-
-// ---------- Price-action structure (CRT, SMC, Sniper, candlestick patterns) ----------
-type Swing = { i: number; p: number; kind: "H" | "L" };
-function swings(cs: Candle[], k = 2): Swing[] {
-  const out: Swing[] = [];
-  for (let i = k; i < cs.length - k; i++) {
-    let hi = true, lo = true;
-    for (let j = i - k; j <= i + k; j++) {
-      if (j === i) continue;
-      if (cs[j].h >= cs[i].h) hi = false;
-      if (cs[j].l <= cs[i].l) lo = false;
-    }
-    if (hi) out.push({ i, p: cs[i].h, kind: "H" });
-    if (lo) out.push({ i, p: cs[i].l, kind: "L" });
-  }
-  return out;
-}
-
-// Market structure: trend from swing sequence, last break of structure / change of character.
-function marketStructure(cs: Candle[]) {
-  const sw = swings(cs);
-  const H = sw.filter((s) => s.kind === "H"), L = sw.filter((s) => s.kind === "L");
-  let trend = "ranging";
-  if (H.length >= 2 && L.length >= 2) {
-    const hh = H.at(-1)!.p > H.at(-2)!.p, hl = L.at(-1)!.p > L.at(-2)!.p;
-    const lh = H.at(-1)!.p < H.at(-2)!.p, ll = L.at(-1)!.p < L.at(-2)!.p;
-    if (hh && hl) trend = "bullish (higher highs + higher lows)";
-    else if (lh && ll) trend = "bearish (lower highs + lower lows)";
-  }
-  // Walk candles; a close beyond the latest swing is BOS if it agrees with the running bias, CHoCH if it flips it.
-  let bias: "bull" | "bear" | null = null;
-  let lastEvent: { type: string; dir: string; level: number; candles_ago: number } | null = null;
-  for (let i = 1; i < cs.length; i++) {
-    const prevH = H.filter((s) => s.i + 2 < i).at(-1), prevL = L.filter((s) => s.i + 2 < i).at(-1);
-    if (prevH && cs[i].c > prevH.p && cs[i - 1].c <= prevH.p) {
-      lastEvent = { type: bias === "bear" ? "CHoCH" : "BOS", dir: "bullish", level: r6(prevH.p)!, candles_ago: cs.length - 1 - i };
-      bias = "bull";
-    } else if (prevL && cs[i].c < prevL.p && cs[i - 1].c >= prevL.p) {
-      lastEvent = { type: bias === "bull" ? "CHoCH" : "BOS", dir: "bearish", level: r6(prevL.p)!, candles_ago: cs.length - 1 - i };
-      bias = "bear";
-    }
-  }
-  return {
-    trend,
-    last_structure_break: lastEvent,
-    recent_swing_highs: H.slice(-3).map((s) => r6(s.p)),
-    recent_swing_lows: L.slice(-3).map((s) => r6(s.p)),
-  };
-}
-
-// Unfilled fair value gaps (3-candle imbalance) in the last 40 candles.
-function fairValueGaps(cs: Candle[]) {
-  const out: { dir: string; top: number; bottom: number; candles_ago: number }[] = [];
-  const start = Math.max(2, cs.length - 40);
-  for (let i = start; i < cs.length; i++) {
-    const a = cs[i - 2], c = cs[i];
-    let g: { dir: string; top: number; bottom: number } | null = null;
-    if (c.l > a.h) g = { dir: "bullish", top: c.l, bottom: a.h };
-    else if (c.h < a.l) g = { dir: "bearish", top: a.l, bottom: c.h };
-    if (!g) continue;
-    const later = cs.slice(i + 1);
-    const filled = g.dir === "bullish" ? later.some((x) => x.l <= g!.bottom) : later.some((x) => x.h >= g!.top);
-    if (!filled) out.push({ ...g, top: r6(g.top)!, bottom: r6(g.bottom)!, candles_ago: cs.length - 1 - i });
-  }
-  return out.slice(-3);
-}
-
-// Order blocks: last opposite candle before a move that broke structure (displacement > 1.5 ATR in 3 candles).
-function orderBlocks(cs: Candle[]) {
-  const a = atr(cs) || 0, out: { dir: string; high: number; low: number; candles_ago: number; mitigated: boolean }[] = [];
-  if (!a) return out;
-  for (let i = Math.max(1, cs.length - 60); i < cs.length - 3; i++) {
-    const move = cs[i + 3].c - cs[i].c;
-    const bullOB = cs[i].c < cs[i].o && move > 1.5 * a;
-    const bearOB = cs[i].c > cs[i].o && move < -1.5 * a;
-    if (!bullOB && !bearOB) continue;
-    const later = cs.slice(i + 4);
-    const mitigated = bullOB ? later.some((x) => x.l <= cs[i].h) : later.some((x) => x.h >= cs[i].l);
-    out.push({ dir: bullOB ? "bullish" : "bearish", high: r6(cs[i].h)!, low: r6(cs[i].l)!, candles_ago: cs.length - 1 - i, mitigated });
-  }
-  return out.slice(-3);
-}
-
-// Candle Range Theory: the previous completed candle is the range; did the newest candles purge one side and close back inside?
-function crt(cs: Candle[]) {
-  if (cs.length < 8) return null;
-  // Find the range candle: the most recent candle that the following candles stayed mostly inside (inside bars).
-  let rIdx = cs.length - 2, inside = 0;
-  for (let i = cs.length - 2; i >= Math.max(0, cs.length - 12); i--) {
-    const after = cs.slice(i + 1, -1);
-    const n = after.filter((x) => x.h <= cs[i].h && x.l >= cs[i].l).length;
-    if (n > inside) { inside = n; rIdx = i; }
-  }
-  const R = cs[rIdx], mid = (R.h + R.l) / 2, after = cs.slice(rIdx + 1), last = cs.at(-1)!;
-  const purgedHigh = after.some((x) => x.h > R.h), purgedLow = after.some((x) => x.l < R.l);
-  const closedInside = last.c < R.h && last.c > R.l;
-  let signal = "none";
-  if (purgedHigh && !purgedLow && closedInside) signal = "high purged and closed back inside: bearish draw to 50% then range low";
-  else if (purgedLow && !purgedHigh && closedInside) signal = "low purged and closed back inside: bullish draw to 50% then range high";
-  else if (last.c > R.h) signal = "closed above range (expansion up, no purge-reversal)";
-  else if (last.c < R.l) signal = "closed below range (expansion down, no purge-reversal)";
-  return { range_high: r6(R.h), range_mid_50: r6(mid), range_low: r6(R.l), inside_bars: inside, range_candles_ago: cs.length - 1 - rIdx, signal };
-}
-
-// M (double top) / W (double bottom) on the last two swings of the same kind, within 0.3 ATR.
-function mwPattern(cs: Candle[]) {
-  const sw = swings(cs), a = atr(cs) || 0;
-  const H = sw.filter((s) => s.kind === "H").slice(-2), L = sw.filter((s) => s.kind === "L").slice(-2);
-  const out: string[] = [];
-  if (a && H.length === 2 && Math.abs(H[0].p - H[1].p) < 0.3 * a && cs.length - 1 - H[1].i <= 12) out.push(`M pattern (double top ~${r6(H[1].p)})`);
-  if (a && L.length === 2 && Math.abs(L[0].p - L[1].p) < 0.3 * a && cs.length - 1 - L[1].i <= 12) out.push(`W pattern (double bottom ~${r6(L[1].p)})`);
-  return out;
-}
-
-// Classic candlestick patterns on the last 3 completed candles.
-function candlePatterns(cs: Candle[]) {
-  if (cs.length < 4) return [];
-  const [a, b, c] = cs.slice(-3);
-  const body = (x: Candle) => Math.abs(x.c - x.o), rng = (x: Candle) => Math.max(1e-12, x.h - x.l);
-  const up = (x: Candle) => x.c > x.o, dn = (x: Candle) => x.c < x.o;
-  const upper = (x: Candle) => x.h - Math.max(x.o, x.c), lower = (x: Candle) => Math.min(x.o, x.c) - x.l;
-  const out: string[] = [];
-  if (body(c) / rng(c) < 0.1) out.push("doji (indecision)");
-  if (lower(c) > 2 * body(c) && upper(c) < body(c) + 0.1 * rng(c)) out.push("hammer / bullish pin bar");
-  if (upper(c) > 2 * body(c) && lower(c) < body(c) + 0.1 * rng(c)) out.push("shooting star / bearish pin bar");
-  if (dn(b) && up(c) && c.c >= b.o && c.o <= b.c) out.push("bullish engulfing");
-  if (up(b) && dn(c) && c.c <= b.o && c.o >= b.c) out.push("bearish engulfing");
-  if (dn(b) && up(c) && c.o < b.c && c.c > (b.o + b.c) / 2 && c.c < b.o) out.push("piercing line");
-  if (up(b) && dn(c) && c.o > b.c && c.c < (b.o + b.c) / 2 && c.c > b.o) out.push("dark cloud cover");
-  if (dn(a) && body(b) < body(a) * 0.4 && up(c) && c.c > (a.o + a.c) / 2) out.push("morning star");
-  if (up(a) && body(b) < body(a) * 0.4 && dn(c) && c.c < (a.o + a.c) / 2) out.push("evening star");
-  if (up(a) && up(b) && up(c) && b.c > a.c && c.c > b.c) out.push("three white soldiers");
-  if (dn(a) && dn(b) && dn(c) && b.c < a.c && c.c < b.c) out.push("three black crows");
-  if (b.h > c.h && b.l < c.l) out.push(dn(b) && up(c) ? "bullish harami" : up(b) && dn(c) ? "bearish harami" : "inside bar");
-  if (Math.abs(b.l - c.l) < 0.05 * rng(c) && dn(b) && up(c)) out.push("tweezer bottom");
-  if (Math.abs(b.h - c.h) < 0.05 * rng(c) && up(b) && dn(c)) out.push("tweezer top");
-  return out;
-}
-
-function ema47State(cs: Candle[]) {
-  const cl = cs.map((c) => c.c), e = ema(cl, 47);
-  if (e == null) return null;
-  const last = cs.at(-1)!, prev = cs.at(-2)!, ePrev = ema(cl.slice(0, -1), 47)!;
-  let cross = "none";
-  if (prev.c >= ePrev && last.c < e && last.c < last.o) cross = "red candle just closed BELOW 47 EMA";
-  else if (prev.c <= ePrev && last.c > e && last.c > last.o) cross = "green candle just closed ABOVE 47 EMA";
-  return { ema47: r6(e), price_vs_ema47: last.c > e ? "above" : "below", cross };
-}
-
-function timeframeView(cs: Candle[], ohlcCount: number) {
-  if (!cs.length) return null;
-  return {
-    last_close: cs.at(-1)!.c,
-    structure: marketStructure(cs),
-    ema47: ema47State(cs),
-    crt: crt(cs),
-    fair_value_gaps: fairValueGaps(cs),
-    order_blocks: orderBlocks(cs),
-    m_w_patterns: mwPattern(cs),
-    candle_patterns: candlePatterns(cs),
-    atr14: r6(atr(cs)),
-    rsi14: r6(rsi(cs.map((c) => c.c))),
-    [`last_${ohlcCount}_ohlc`]: cs.slice(-ohlcCount).map((c) => [c.o, c.h, c.l, c.c]),
-  };
-}
-
 function setupScore(cs: Candle[]) {
   const cl = cs.map((c) => c.c), last = cl.at(-1)!;
   const a = atr(cs), s20 = sma(cl, 20), s50 = sma(cl, 50), r = rsi(cl);
@@ -475,27 +260,6 @@ async function claude(user: string, maxTokens: number, system?: string): Promise
   return (j.content || []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
 }
 
-const SYSTEM = `You are the decision engine of an automated trading bot on Deriv, trading Rise/Fall contracts (you win if price is higher/lower at expiry; there is no stop loss or take profit, so the move must happen within the chosen duration).
-Goal: make as much profit as possible over time while protecting the account. A skipped trade costs nothing; a bad trade costs real money.
-
-You get the same market at several timeframes (daily, 4h, 15m, 5m), with structure already computed: swing highs/lows, trend, last BOS/CHoCH, fair value gaps, order blocks, CRT ranges, M/W patterns, 47 EMA, candlestick patterns. Read them top-down.
-
-PLAYBOOK (the trader's own strategies; prefer these):
-1. "crt-purge" (Candle Range Theory): a candle is a range (high, 50%, low). When price purges (wicks beyond) ONE side of the range and closes back inside, trade toward the 50% level and then the opposite end. Stronger with: more inside bars in the range, the range sitting at a higher-timeframe key level (order block, FVG), a 4h/daily CRT agreeing with the 15m/5m one, and a structure break on the lower timeframe confirming the purge. Each extra confluence adds quality.
-2. "smc-ob-retest" / "smc-choch" (Smart Money Concepts): find the trend from market structure (BOS = continuation, CHoCH = possible reversal). Trade WITH the higher-timeframe structure when price returns into an unmitigated order block or unfilled fair value gap, ideally after liquidity (an equal high/low or prior swing) has been swept. A fresh CHoCH on 15m against a 4h/daily level can signal a reversal.
-3. "sniper-m-ema47" / "sniper-w-ema47" (Sniper Entry): daily trend from higher highs/lows decides direction. On 4h mark support/resistance (swing levels). On 15m wait for price at resistance + an M pattern + a red candle CLOSING below the 47 EMA → Fall. Mirror: at support + W pattern + green candle closing above the 47 EMA → Rise. If the candle fails to close through the 47 EMA, no trade.
-4. Candlestick patterns (engulfing, hammer/pin bar, shooting star, morning/evening star, piercing, dark cloud, three soldiers/crows, tweezers, harami) are CONFIRMATION only, at a key level and in context of the trend — never a reason alone.
-Discipline: don't rush setups; if the rules are not met, HOLD. Trade with the higher timeframe unless a clear CRT purge or CHoCH says otherwise.
-
-Duration: pick it from the timeframe your setup lives on — 5m setups 5-15 min, 15m setups 15-60 min — and long enough for price to reach the 50%/target level given the ATR.
-Confidence: be honest and calibrated, 0-100. Roughly: one weak signal 30-45, a playbook setup with all its rules met 60-70, setup plus 2+ extra confluences across timeframes 70-85. Never inflate confidence to force a trade. Synthetic indices are random by design: price-action patterns carry little or no edge there, so rate them accordingly.
-You may use other strategies you know if they clearly fit better.
-Name the strategy in short lowercase words with hyphens, reusing the playbook names above (or existing names) when it is the same idea.
-Strategies marked "dropped" have lost too often: do not use them. Prefer "boosted" ones when they fit.
-Read the lessons from past losses and do not repeat those mistakes.
-Answer with ONLY a JSON object, no other text, and keep "reason" under 25 words:
-{"action":"CALL|PUT|HOLD","strategy":"name","confidence":0-100,"duration_minutes":integer,"reason":"one short sentence"}`;
-
 type Decision = { action: string; strategy: string; confidence: number; duration_minutes: number; reason: string; at?: string };
 
 function cleanStrategy(s: unknown) {
@@ -531,7 +295,7 @@ async function decide(symbol: string, kind: string, cs: Candle[], stats: Record<
   const board = Object.fromEntries(Object.entries(stats).map(([k, s]) => [k, `${s.state}, ${s.win_rate}% of ${s.n}`]));
   const prompt =
     `Symbol: ${symbol} (${kind === "forex" ? "real market (forex, commodity, index or similar)" : "Deriv synthetic index, random by design"})\n` +
-    `Time (UTC): ${nowIso()}\nCandle size: ${CFG.candleSeconds / 60} minutes\n` +
+    `Time (UTC): ${nowIso()} | New York time: ${new Date().toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", hour: "numeric", minute: "2-digit" })}\nCandle size: ${CFG.candleSeconds / 60} minutes\n` +
     `Allowed duration: ${minDur}-${CFG.maxDur} minutes\n` +
     `5m indicators: ${JSON.stringify({ ...summary(cs), last_30_candles_ohlc: undefined })}\n` +
     `Multi-timeframe structure (oldest to newest OHLC): ${JSON.stringify(mtf)}\n` +
