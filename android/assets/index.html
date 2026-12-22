@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Trader</title>
+<style>
+  :root{--bg:#0f1115;--card:#181b22;--line:#262a33;--text:#e8eaef;--muted:#9aa1ad;--up:#3ecf8e;--down:#ff6b6b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  main{max-width:760px;margin:0 auto;padding:16px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+  h1{font-size:20px;margin:0}
+  h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:22px 0 8px}
+  .pill{font-size:12px;padding:4px 10px;border-radius:99px;border:1px solid var(--line);color:var(--muted)}
+  .pill.demo{color:#8ab4ff;border-color:#2c4170}.pill.real{color:#ffb86b;border-color:#6b4a22}
+  .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+  .label{font-size:12px;color:var(--muted)}
+  .big{font-size:24px;font-weight:650;margin-top:2px}
+  .up{color:var(--up)}.down{color:var(--down)}.muted{color:var(--muted)}
+  button{width:100%;min-height:48px;border-radius:12px;border:0;font-size:16px;font-weight:600;margin-top:14px;cursor:pointer}
+  .pause{background:var(--down);color:#fff}.resume{background:var(--up);color:#06281a}.plain{background:var(--line);color:var(--text)}
+  .row{display:flex;justify-content:space-between;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+  .row:last-child{border-bottom:0}
+  .reason{font-size:13px;color:var(--muted);margin-top:2px}
+  .log{font:12px/1.5 ui-monospace,Menlo,monospace;color:var(--muted);white-space:pre-wrap}
+  .status{font-size:13px;color:var(--muted);margin-top:4px}
+  label{display:block;font-size:13px;color:var(--muted);margin:12px 0 4px}
+  input{width:100%;min-height:46px;border-radius:10px;border:1px solid var(--line);background:#0b0d11;color:var(--text);padding:0 12px;font-size:15px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <section id="setup" hidden>
+    <h1>Connect your bot</h1>
+    <p class="muted">Enter your Supabase project ref and the dashboard password you set. They're saved only on this phone.</p>
+    <form id="setupForm">
+      <label for="ref">Supabase project ref (e.g. abcdxyzklmn)</label>
+      <input id="ref" autocomplete="off" autocapitalize="off" required>
+      <label for="pw">Dashboard password</label>
+      <input id="pw" type="password" required>
+      <button class="resume" type="submit">Open dashboard</button>
+    </form>
+    <div class="status" id="setupMsg"></div>
+  </section>
+
+  <section id="dash" hidden>
+    <header>
+      <div><h1>Claude Trader</h1><div class="status" id="status">Loading…</div></div>
+      <span class="pill" id="acct">—</span>
+    </header>
+    <div class="grid">
+      <div class="card"><div class="label">Balance</div><div class="big" id="bal">—</div></div>
+      <div class="card"><div class="label">Today</div><div class="big" id="today">—</div><div class="label" id="todayn"></div></div>
+      <div class="card"><div class="label">Last 7 days</div><div class="big" id="week">—</div><div class="label" id="weekn"></div></div>
+      <div class="card"><div class="label">Open trades</div><div class="big" id="openn">—</div></div>
+    </div>
+    <div class="card" style="margin-top:10px">
+      <div class="label" id="goalLabel">Today vs 10× goal</div>
+      <div style="height:12px;background:var(--line);border-radius:99px;margin-top:8px"><div id="goalBar" style="height:12px;width:0;background:var(--up);border-radius:99px"></div></div>
+      <div class="label" id="goalText" style="margin-top:6px"></div>
+    </div>
+    <button id="toggle" class="pause">Pause trading</button>
+    <h2>What Claude is thinking</h2><div class="card" id="decisions"></div>
+    <h2>Strategy scoreboard</h2><div class="card" id="strategies"></div>
+    <h2>Open trades</h2><div class="card" id="open"></div>
+    <h2>Recent trades</h2><div class="card" id="trades"></div>
+    <h2>Lessons learned</h2><div class="card" id="lessons"></div>
+    <h2>Rules</h2><div class="card" id="rules"></div>
+    <h2>Activity log</h2><div class="card log" id="log"></div>
+    <button id="logout" class="plain">Disconnect this phone</button>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const store = { get(k){ try { return localStorage.getItem(k); } catch { return mem[k] || null; } },
+                set(k,v){ try { localStorage.setItem(k,v); } catch { mem[k]=v; } },
+                del(k){ try { localStorage.removeItem(k); } catch { delete mem[k]; } } };
+const mem = {};
+const base = () => "https://" + store.get("ct_ref") + ".supabase.co/functions/v1/trader-dashboard";
+const headers = () => ({ "x-password": store.get("ct_pw") || "" });
+
+const money = (v, sign) => v == null ? "—" : (sign && v > 0 ? "+" : "") + Number(v).toFixed(2);
+const cls = v => v > 0 ? "up" : v < 0 ? "down" : "";
+const ago = iso => { if (!iso) return "never"; const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  return s < 60 ? s + "s ago" : s < 3600 ? Math.round(s/60) + "m ago" : Math.round(s/3600) + "h ago"; };
+const dirWord = d => d === "CALL" ? "Rise" : d === "PUT" ? "Fall" : d;
+function el(tag, text, className) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (className) e.className = className; return e; }
+function row(left, right, sub, rightClass) { const r = el("div", null, "row"), l = el("div");
+  l.appendChild(el("div", left)); if (sub) l.appendChild(el("div", sub, "reason")); r.appendChild(l); r.appendChild(el("div", right, rightClass)); return r; }
+function fill(id, nodes, empty) { $(id).replaceChildren(...(nodes.length ? nodes : [el("div", empty, "muted")])); }
+
+let paused = false, timer = null;
+async function load() {
+  try {
+    const r = await fetch(base(), { headers: headers() });
+    if (r.status === 401) { showSetup("Wrong password."); return; }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const s = await r.json(); const st = s.state || {}; const a = st.account || {};
+    paused = s.paused;
+    $("acct").textContent = a.loginid ? (a.is_virtual ? "DEMO " : "REAL ") + a.loginid : "not connected";
+    $("acct").className = "pill " + (a.is_virtual ? "demo" : a.loginid ? "real" : "");
+    const stText = st.cooldown_until ? "Cooling down until " + new Date(st.cooldown_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : (st.status || "waiting for first run");
+    $("status").textContent = (s.paused ? (s.paused_reason === "daily limit" ? "Resting until tomorrow" : "Paused by you") : stText) + " · checked " + ago(st.last_check);
+    $("bal").textContent = money(st.balance) + " " + (a.currency || "");
+    $("today").textContent = money(s.today.profit, true); $("today").className = "big " + cls(s.today.profit);
+    $("todayn").textContent = s.today.count + " trades · " + s.today.wins + " won";
+    $("week").textContent = money(s.week.profit, true); $("week").className = "big " + cls(s.week.profit);
+    $("weekn").textContent = s.week.count + " trades · " + s.week.wins + " won";
+    $("openn").textContent = s.open.length;
+    $("toggle").textContent = paused ? "Resume trading" : "Pause trading"; $("toggle").className = paused ? "resume" : "pause";
+    const g = s.goal || {};
+    $("goalLabel").textContent = "Today vs " + (g.multiple || 10) + "× goal";
+    $("goalBar").style.width = (g.progress_pct || 0).toFixed(1) + "%";
+    $("goalText").textContent = money(s.today.profit, true) + " of +" + money(g.target_profit) + " · " + (g.progress_pct || 0).toFixed(1) + "%"
+      + (s.cooldowns_today ? " · cool-downs today: " + s.cooldowns_today : "");
+    const tag = x => x.strategy ? " · " + x.strategy : "";
+    fill("decisions", Object.entries(s.decisions || {}).map(([sym, d]) =>
+      row(sym + " · " + dirWord(d.action) + (d.strategy && d.strategy !== "none" ? " · " + d.strategy : "") + (d.confidence ? " (" + d.confidence + "%)" : ""), ago(d.at), d.reason, "muted")), "No decisions yet");
+    const states = { boosted: "Boosted ×1.5", dropped: "Dropped", testing: "Testing" };
+    fill("strategies", Object.entries(s.strategies || {}).sort((a, b) => b[1].profit - a[1].profit).map(([name, st]) =>
+      row(name, states[st.state] || st.state, st.win_rate + "% won of " + st.n + " · " + money(st.profit, true), st.state === "boosted" ? "up" : st.state === "dropped" ? "down" : "muted")),
+      "No finished trades yet. Strategies are judged after 10 trades each.");
+    fill("open", s.open.map(x => row(x.symbol + " · " + dirWord(x.direction) + tag(x) + " · stake " + money(x.stake), x.duration_min + "m", x.reason, "muted")), "None");
+    fill("trades", s.trades.map(x => row(x.symbol + " · " + dirWord(x.direction) + tag(x) + " · " + x.confidence + "%", money(x.profit, true), x.reason, cls(Number(x.profit)))), "No closed trades yet");
+    fill("lessons", s.lessons.map(l => el("div", "• " + l.lesson, "reason")), "None yet. Claude writes one after each loss.");
+    const ru = s.rules;
+    fill("rules", [
+      row("Weekdays " + ru.session_utc + " UTC", ru.forex.map(x => x.replace("frx", "")).join(", ")),
+      row("Nights & weekends (half stake)", ru.synthetic.join(", ")),
+      row("Stake", ru.risk_percent + "–" + ru.max_risk_percent + "% (cap " + ru.hard_cap_percent + "%)"),
+      row("Min confidence", ru.min_confidence + "%"), row("Max open trades", String(ru.max_open)),
+      row("Lose " + ru.loss_limit_percent + "%", ru.cooldown_hours + "h cool-down, stop after " + ru.max_cooldowns),
+      row("Model", ru.model)], "");
+    $("log").textContent = s.log.map(l => new Date(l.at).toLocaleTimeString() + "  " + l.msg).join("\n");
+  } catch (e) { $("status").textContent = "Can't reach the bot (" + e.message + ")"; }
+}
+function showSetup(msg) { clearInterval(timer); $("dash").hidden = true; $("setup").hidden = false;
+  $("ref").value = store.get("ct_ref") || "pztcrxioeccjljmjhagg"; $("setupMsg").textContent = msg || ""; }
+function showDash() { $("setup").hidden = true; $("dash").hidden = false; load(); clearInterval(timer); timer = setInterval(load, 15000); }
+
+$("setupForm").onsubmit = e => { e.preventDefault();
+  let ref = $("ref").value.trim().replace(/^https?:\/\//, "").split(".")[0];
+  store.set("ct_ref", ref); store.set("ct_pw", $("pw").value); showDash(); };
+$("toggle").onclick = async () => {
+  if (paused && !confirm("Resume automatic trading?")) return;
+  await fetch(base() + "?action=" + (paused ? "resume" : "pause"), { method: "POST", headers: headers() }); load(); };
+$("logout").onclick = () => { store.del("ct_pw"); showSetup(); };
+store.get("ct_ref") && store.get("ct_pw") ? showDash() : showSetup();
+</script>
+</body>
+</html>
