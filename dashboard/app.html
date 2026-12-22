@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Trader</title>
+<meta name="claude:search" content="A live monitor for an automated trading bot on a demo account. It shows the balance, whether the bot is running, a profit curve across closed trades, open and recent trades with their results, a strategy scoreboard, the bot's latest decisions per market and its activity log. Dark deep-blue app screen, refreshes itself every minute; read-only, like a trading terminal or bot status page.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#0a2540;--band:#0d2d4d;--line:#1d4266;--ink:#fff;--mut:#a9bfd6;--sky:#8fd3ff;--pink:#ff5c8a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1240px;margin:0 auto;padding:20px 16px 40px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+h1{font-size:20px;font-weight:700;margin:0}
+h2{font-size:18px;font-weight:600;margin:0 0 10px}
+.pill{font-size:13px;padding:4px 12px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}
+.pill.demo{color:var(--sky);border-color:#2b5d8a}.pill.real{color:var(--pink);border-color:var(--pink)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--mut);margin-right:7px}
+.dot.on{background:var(--sky);box-shadow:0 0 0 4px #8fd3ff33}.dot.off{background:var(--pink)}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:24px;align-items:end;margin:22px 0 26px}
+.bal{font-size:clamp(44px,9vw,76px);font-weight:300;line-height:1.05;letter-spacing:-.02em}
+.sub{color:var(--mut);font-size:15px}
+.figs{display:flex;flex-wrap:wrap;gap:22px;margin-top:16px}
+.figs b{display:block;font-size:24px;font-weight:600}
+.up{color:var(--sky)}.down{color:var(--pink)}.mut{color:var(--mut)}
+#chart{width:100%;height:210px;display:block}
+.cols{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+section{background:var(--band);border-radius:14px;padding:18px;margin-top:24px}
+.cols section{margin-top:0}
+.row{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}
+.row .r{text-align:end;white-space:nowrap;font-weight:600}
+.why{font-size:14px;color:var(--mut);margin-top:2px}
+.bar{height:6px;background:var(--line);border-radius:9px;margin-top:6px}.bar i{display:block;height:6px;border-radius:9px;background:var(--sky)}
+.log{font-size:13px;color:var(--mut);max-height:360px;overflow:auto}
+.log div{padding:5px 0;border-top:1px solid var(--line)}
+.note{font-size:13px;color:var(--mut);margin-top:24px}
+.msg{background:var(--band);border-radius:14px;padding:22px;margin-top:24px}
+button{font:inherit;font-weight:600;min-height:44px;padding:0 18px;border-radius:10px;border:0;background:var(--sky);color:#0a2540;cursor:pointer}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+[hidden]{display:none!important}
+@media(max-width:760px){.hero,.cols{grid-template-columns:minmax(0,1fr)}.cols section+section{margin-top:0}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Claude Trader</h1><div class="sub"><span class="dot" id="dot"></span><span id="status">Connecting to your Supabase…</span></div></div>
+    <span class="pill" id="acct">—</span>
+  </header>
+
+  <div id="err" class="msg" hidden><h2 id="errT">Can't read the bot</h2><p class="mut" id="errM"></p><button id="retry" type="button">Try again</button></div>
+
+  <div id="app">
+    <div class="hero">
+      <div>
+        <div class="sub">Balance</div>
+        <div class="bal" id="bal">—</div>
+        <div class="figs">
+          <div><span class="sub">Today</span><b id="today">—</b></div>
+          <div><span class="sub">All time</span><b id="all">—</b></div>
+          <div><span class="sub">Win rate</span><b id="wr">—</b></div>
+        </div>
+      </div>
+      <div><div class="sub" id="chartT">Profit across closed trades</div><svg id="chart" role="img" aria-label="Cumulative profit across closed trades"></svg></div>
+    </div>
+
+    <section><h2>Open trades</h2><div id="open"></div></section>
+    <div class="cols" style="margin-top:24px">
+      <section><h2>Recent trades</h2><div id="trades"></div></section>
+      <section><h2>Strategy scoreboard</h2><div id="strats"></div></section>
+    </div>
+    <section><h2>What Claude is deciding</h2><div class="sub" id="decN" style="margin-bottom:6px"></div><div id="dec"></div></section>
+    <div class="cols" style="margin-top:24px">
+      <section><h2>Lessons learned</h2><div id="lessons"></div></section>
+      <section><h2>Activity log</h2><div class="log" id="log"></div></section>
+    </div>
+    <p class="note">Read-only view of the bot's Supabase data through your Supabase connector. Refreshes every minute. It can't pause the bot or change settings.</p>
+  </div>
+</main>
+<script>
+{
+const PROJECT = "pztcrxioeccjljmjhagg";
+const SQL = `select json_build_object('now', now(),
+ 'state', (select v from public.settings where k = 'state'),
+ 'paused', (select v from public.settings where k = 'paused'),
+ 'paused_reason', (select v from public.settings where k = 'paused_reason'),
+ 'min_confidence', (select v from public.settings where k = 'min_confidence'),
+ 'decisions', (select v from public.settings where k = 'decisions'),
+ 'strategies', (select v from public.settings where k = 'strategies'),
+ 'trades', (select coalesce(json_agg(t order by t.id desc), '[]'::json) from (select id, opened_at, closed_at, symbol, direction, strategy, stake, duration_min, confidence, reason, status, profit from public.trades order by id desc limit 100) t),
+ 'lessons', (select coalesce(json_agg(l order by l.id desc), '[]'::json) from (select id, created_at, symbol, lesson from public.lessons order by id desc limit 8) l),
+ 'log', (select coalesce(json_agg(g order by g.id desc), '[]'::json) from (select id, at, msg from public.log order by id desc limit 40) g)) as d;`;
+
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const num = v => v == null || v === "" ? null : Number(v);
+const money = (v, sign) => v == null || isNaN(v) ? "—" : (sign && v > 0 ? "+" : "") + v.toFixed(2);
+const cls = v => v > 0 ? "up" : v < 0 ? "down" : "";
+const word = d => d === "CALL" ? "Rise" : d === "PUT" ? "Fall" : d === "HOLD" ? "Hold" : (d || "");
+const ago = iso => { if (!iso) return "never"; const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  return s < 60 ? s + "s ago" : s < 3600 ? Math.round(s / 60) + "m ago" : s < 172800 ? Math.round(s / 3600) + "h ago" : Math.round(s / 86400) + "d ago"; };
+const when = iso => new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+function row(left, sub, right, rcls) { const r = el("div", null, "row"), l = el("div");
+  l.append(el("div", left)); if (sub) l.append(el("div", sub, "why")); r.append(l, el("div", right, "r " + (rcls || ""))); return r; }
+function fill(id, nodes, empty) { $(id).replaceChildren(...(nodes.length ? nodes : [el("div", empty, "mut")])); }
+
+function parse(result) {
+  const texts = [];
+  const p = result && result.payload;
+  if (typeof p === "string") texts.push(p); else if (p && typeof p.result === "string") texts.push(p.result); else if (p && p.d) return p.d;
+  for (const c of (result && result.content) || []) if (c && c.type === "text") texts.push(c.text);
+  for (let t of texts) {
+    try { const o = JSON.parse(t); if (o && typeof o.result === "string") t = o.result; else if (Array.isArray(o) && o[0] && o[0].d) return o[0].d; } catch {}
+    const m = t.match(/<untrusted-data-([\w-]+)>\s*(\[[\s\S]*\])\s*<\/untrusted-data-\1>/);
+    if (m) { const rows = JSON.parse(m[2]); if (rows[0] && rows[0].d) return rows[0].d; }
+  }
+  throw new Error("Unexpected reply from Supabase");
+}
+
+let last = null;
+function draw() {
+  const svg = $("chart"); if (!last) return;
+  const closed = last.trades.filter(t => t.status !== "open" && t.profit != null).slice().reverse();
+  const W = svg.clientWidth || 600, H = svg.clientHeight || 210, pad = 8;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.replaceChildren();
+  if (!closed.length) { const t = document.createElementNS("http://www.w3.org/2000/svg", "text"); t.setAttribute("x", 0); t.setAttribute("y", H / 2); t.setAttribute("fill", "#a9bfd6"); t.textContent = "No closed trades yet"; svg.append(t); return; }
+  let c = 0; const pts = [0, ...closed.map(t => c += Number(t.profit))];
+  const lo = Math.min(0, ...pts), hi = Math.max(0, ...pts), span = hi - lo || 1;
+  const x = i => pad + i * (W - 2 * pad) / (pts.length - 1), y = v => pad + (hi - v) * (H - 2 * pad - 18) / span;
+  const ns = "http://www.w3.org/2000/svg", mk = (n, a) => { const e = document.createElementNS(ns, n); for (const k in a) e.setAttribute(k, a[k]); svg.append(e); return e; };
+  mk("line", { x1: pad, x2: W - pad, y1: y(0), y2: y(0), stroke: "#1d4266", "stroke-dasharray": "4 4" });
+  const d = pts.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join("");
+  mk("path", { d: d + `L${x(pts.length - 1)} ${y(0)}L${x(0)} ${y(0)}Z`, fill: "#8fd3ff22" });
+  mk("path", { d, fill: "none", stroke: "#8fd3ff", "stroke-width": 2.5, "stroke-linejoin": "round" });
+  closed.forEach((t, i) => mk("circle", { cx: x(i + 1), cy: y(pts[i + 1]), r: 4, fill: Number(t.profit) >= 0 ? "#8fd3ff" : "#ff5c8a" }));
+  const lab = mk("text", { x: W - pad, y: H - 2, "text-anchor": "end", fill: "#a9bfd6", "font-size": 13 });
+  lab.textContent = closed.length + " closed trades · " + money(c, true);
+}
+const ro = new ResizeObserver(draw); ro.observe($("chart"));
+
+function render(d) {
+  last = d; $("err").hidden = true; $("app").hidden = false;
+  const st = d.state || {}, a = st.account || {};
+  $("acct").textContent = a.loginid ? (a.is_virtual ? "DEMO " : "REAL ") + a.loginid : "not connected";
+  $("acct").className = "pill " + (a.is_virtual ? "demo" : a.loginid ? "real" : "");
+  const stale = !st.last_check || Date.now() - Date.parse(st.last_check) > 10 * 60e3;
+  let s = d.paused ? (d.paused_reason === "daily limit" ? "Resting until tomorrow" : "Paused") : st.cooldown_until ? "Cooling down until " + new Date(st.cooldown_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : (st.status || "waiting for first run");
+  if (stale && !d.paused) s = "Not checking markets";
+  $("status").textContent = s + " · last check " + ago(st.last_check);
+  $("dot").className = "dot " + (d.paused || stale || !st.connected ? "off" : "on");
+  $("bal").textContent = money(num(st.balance)) + (a.currency ? " " + a.currency : "");
+
+  const trades = d.trades || [], open = trades.filter(t => t.status === "open"), closed = trades.filter(t => t.status !== "open");
+  const day = new Date(); day.setHours(0, 0, 0, 0);
+  const tc = closed.filter(t => t.closed_at && Date.parse(t.closed_at) >= day.getTime());
+  const sum = xs => xs.reduce((s, t) => s + Number(t.profit || 0), 0);
+  const tp = sum(tc), ap = sum(closed), wins = closed.filter(t => t.status === "won").length;
+  $("today").textContent = money(tp, true); $("today").className = cls(tp);
+  $("all").textContent = money(ap, true); $("all").className = cls(ap);
+  $("wr").textContent = closed.length ? Math.round(wins / closed.length * 100) + "%" : "—";
+  draw();
+
+  const tag = t => [t.symbol, word(t.direction), t.strategy].filter(Boolean).join(" · ");
+  fill("open", open.map(t => row(tag(t), "Stake " + money(num(t.stake)) + " · " + t.duration_min + " min · " + t.confidence + "% · opened " + ago(t.opened_at) + (t.reason ? " — " + t.reason : ""), "open", "mut")), "No open trades. The bot only enters when timeframes line up.");
+  fill("trades", closed.slice(0, 15).map(t => row(tag(t), when(t.opened_at) + " · " + t.confidence + "% · stake " + money(num(t.stake)), (t.status === "won" ? "Won " : "Lost ") + money(num(t.profit), true), cls(Number(t.profit)))), "No closed trades yet");
+  const states = { boosted: "Boosted", dropped: "Dropped", testing: "Testing" };
+  fill("strats", Object.entries(d.strategies || {}).sort((a, b) => b[1].profit - a[1].profit).map(([n, s]) => {
+    const r = row(n, s.wins + " of " + s.n + " won · " + (states[s.state] || s.state), money(num(s.profit), true), cls(s.profit));
+    const b = el("div", null, "bar"), i = el("i"); i.style.width = Math.max(0, Math.min(100, s.win_rate || 0)) + "%"; b.append(i); r.firstChild.append(b); return r; }), "No strategies scored yet");
+  const decs = Object.entries(d.decisions || {}).sort((a, b) => Date.parse(b[1].at) - Date.parse(a[1].at));
+  const holds = decs.filter(([, x]) => x.action === "HOLD").length;
+  $("decN").textContent = decs.length ? decs.length + " markets looked at recently · " + holds + " holds · needs " + (d.min_confidence ?? "—") + "% confidence to trade" : "";
+  fill("dec", decs.slice(0, 8).map(([sym, x]) => row(sym + " · " + word(x.action) + (x.strategy && x.strategy !== "none" ? " · " + x.strategy : ""), x.reason, (x.confidence != null ? x.confidence + "% · " : "") + ago(x.at), x.action === "HOLD" ? "mut" : "up")), "No decisions yet");
+  fill("lessons", (d.lessons || []).map(l => row(l.lesson, (l.symbol ? l.symbol + " · " : "") + when(l.created_at), "", "")), "None yet. Claude writes one after each loss.");
+  fill("log", (d.log || []).map(l => el("div", new Date(l.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + "  " + l.msg)), "No activity yet");
+}
+
+function fail(title, msg, canRetry) {
+  $("err").hidden = false; $("errT").textContent = title; $("errM").textContent = msg; $("retry").hidden = !canRetry;
+  $("status").textContent = "Not connected"; $("dot").className = "dot off";
+  if (!last) $("app").hidden = true;
+}
+
+const hints = { server_not_connected: " Connect Supabase in Claude's connector settings.", needs_reauth: " Sign in to Supabase again in Claude's connector settings.", not_granted: " Allow this app to use Supabase when asked." };
+let mcp = null, timer = null, busy = false, halted = false;
+async function refresh() {
+  if (!mcp || busy || halted || document.hidden) return;
+  busy = true;
+  try { render(parse(await mcp.callTool("Supabase", "execute_sql", { project_id: PROJECT, query: SQL }))); }
+  catch (e) {
+    const code = e && e.code;
+    if (code && code !== "tool_error" && !e.retryable) halted = true;
+    fail("Can't reach Supabase", ((e && e.message) || code || "Unknown error") + (hints[code] || ""), true);
+  } finally { busy = false; }
+}
+async function start() {
+  halted = false;
+  mcp = mcp || await claude.use("mcp");
+  if (!mcp) { fail("Supabase isn't available here", "Open this app on claude.ai while signed in to the account that has the Supabase connector.", false); return; }
+  refresh(); clearInterval(timer); timer = setInterval(refresh, 60000);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+setInterval(() => { if (last) { const st = last.state || {}; $("status").textContent = $("status").textContent.replace(/last check .*$/, "last check " + ago(st.last_check)); } }, 15000);
+$("retry").addEventListener("click", start);
+if (window.claude && claude.use) start(); else fail("Open this in Claude", "This app reads your bot through your Supabase connector, so it only works on claude.ai.", false);
+}
+</script>
+</body>
+</html>
